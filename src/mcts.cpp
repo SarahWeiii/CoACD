@@ -1286,6 +1286,137 @@ namespace coacd
                 iter = batch;
             }
         }
+
+        // Speculative parallel wave pre-evaluation for depth-1 expansions,
+        // committed strictly in exact UCT order with exact RNG replay.
+        if (inner_threads >= 4 && iter < computation_budget && !root_state->is_terminal() && node->is_all_expand())
+        {
+            const double C = cost / sqrt(2.0);
+            const int K = static_cast<int>(node->children.size());
+            vector<std::unordered_map<int, BatchJob>> cache(K);
+            std::unordered_map<Node *, int> child_to_idx;
+            child_to_idx.reserve(K * 2);
+            for (int j = 0; j < K; j++)
+                child_to_idx[node->children[j]] = j;
+
+            auto launch_wave = [&](int required_j, int required_move) {
+                const int rem = computation_budget - iter;
+                const int wave_target = std::min(rem, inner_threads);
+                vector<int> sim_visits(K);
+                vector<int> sim_next(K);
+                vector<int> max_moves(K);
+                vector<bool> can_expand(K);
+                for (int j = 0; j < K; j++)
+                {
+                    Node *ch = node->children[j];
+                    State *cs = ch->get_state();
+                    sim_visits[j] = ch->visit_times;
+                    if (!cs->is_terminal())
+                    {
+                        const Part &wp = cs->current_parts[cs->worst_part_idx];
+                        sim_next[j] = wp.next_choice;
+                        max_moves[j] = (int)wp.available_moves.size();
+                        can_expand[j] = (sim_next[j] < max_moves[j]);
+                    }
+                    else
+                    {
+                        sim_next[j] = 0;
+                        max_moves[j] = 0;
+                        can_expand[j] = false;
+                    }
+                }
+
+                vector<BatchJob> jobs;
+                vector<pair<int, int>> job_keys;
+                jobs.reserve(wave_target);
+                job_keys.reserve(wave_target);
+
+                auto try_add = [&](int j, int m) {
+                    if (!can_expand[j] || m >= max_moves[j])
+                        return false;
+                    if (cache[j].find(m) != cache[j].end())
+                        return false;
+                    BatchJob job;
+                    job.parent_node = node->children[j];
+                    job.move_idx = m;
+                    jobs.push_back(std::move(job));
+                    job_keys.emplace_back(j, m);
+                    return true;
+                };
+
+                int N_sim = node->visit_times;
+                if (try_add(required_j, required_move))
+                {
+                    sim_next[required_j]++;
+                    sim_visits[required_j]++;
+                    N_sim++;
+                }
+
+                int steps = 0;
+                const int max_sim_steps = rem * 2;
+                while ((int)jobs.size() < wave_target && steps++ < max_sim_steps)
+                {
+                    const double two_log_N = 2.0 * log((double)N_sim);
+                    int best_j = -1;
+                    double best_score = INF;
+                    for (int j = 0; j < K; j++)
+                    {
+                        if (!can_expand[j] || sim_next[j] >= max_moves[j])
+                            continue;
+                        double sc = node->children[j]->quality_value - C * sqrt(two_log_N / sim_visits[j]);
+                        if (sc < best_score)
+                        {
+                            best_score = sc;
+                            best_j = j;
+                        }
+                    }
+                    if (best_j < 0)
+                        break;
+                    int m = sim_next[best_j]++;
+                    sim_visits[best_j]++;
+                    N_sim++;
+                    try_add(best_j, m);
+                }
+
+                if (!jobs.empty())
+                {
+                    eval_parallel_batch(jobs);
+                    for (size_t k = 0; k < jobs.size(); ++k)
+                        cache[job_keys[k].first].emplace(job_keys[k].second, std::move(jobs[k]));
+                }
+            };
+
+            while (iter < computation_budget)
+            {
+                Node *c = best_child(node, true, cost);
+                State *cs = c->get_state();
+                auto child_it = child_to_idx.find(c);
+                if (child_it != child_to_idx.end() && !cs->is_terminal() && !c->is_all_expand())
+                {
+                    int cj = child_it->second;
+                    int m = cs->current_parts[cs->worst_part_idx].next_choice;
+                    auto it = cache[cj].find(m);
+                    if (it == cache[cj].end())
+                    {
+                        launch_wave(cj, m);
+                        it = cache[cj].find(m);
+                    }
+                    if (it != cache[cj].end())
+                    {
+                        commit_job(it->second);
+                        cache[cj].erase(it);
+                        iter++;
+                        continue;
+                    }
+                }
+                current_path.clear();
+                bool flag = false;
+                Node *expand_node = tree_policy(node, cost, flag, inner_threads);
+                double reward = default_policy(expand_node, params, current_path, inner_threads);
+                backup(expand_node, reward, current_path, best_path);
+                iter++;
+            }
+        }
 #endif
 
         for (; iter < computation_budget; iter++)
