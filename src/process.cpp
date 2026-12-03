@@ -293,7 +293,7 @@ namespace coacd
 
 #if defined(_OPENMP)
             // Use high-performance OpenMP parallel loop (variables are shared explicitly to support legacy GCC compilers).
-            #pragma omp parallel for default(none) shared(bound, process_index, costMatrix, cvxs, params, threshold, partMeshs)
+            #pragma omp parallel for schedule(dynamic, 1) default(none) shared(bound, process_index, costMatrix, cvxs, params, threshold, partMeshs)
             for (int idx = 0; idx < bound; ++idx)
             {
             	process_index(idx);
@@ -403,9 +403,9 @@ namespace coacd
                 costSize = costSize - 1;
 
                 // Calculate costs versus the new hull
-                size_t rowIdx = ((p2 - 1) * p2) >> 1;
-                for (size_t i = 0; (i < p2); ++i)
-                {
+                const size_t baseRow = ((p2 - 1) * p2) >> 1;
+                auto update_pair = [&](size_t i) {
+                    size_t idx = (i < p2) ? (baseRow + i) : (((i - 1) * i) >> 1) + p2;
                     double dist = MeshDist(cvxs[p2], cvxs[i]);
                     if (dist < threshold)
                     {
@@ -413,35 +413,28 @@ namespace coacd
                         MergeCH(cvxs[p2], cvxs[i], combinedCH, params);
                         MergeMesh(partMeshs[p2], partMeshs[i], combinedMesh);
                         random_engine.seed(params.seed); // per-pair, matching process_index
-                        costMatrix[rowIdx++] = ComputeHCost(combinedMesh, combinedCH, params.rv_k, params.resolution, params.seed);
+                        costMatrix[idx] = ComputeHCost(combinedMesh, combinedCH, params.rv_k, params.resolution, params.seed);
                     }
                     else
-                        costMatrix[rowIdx++] = INF;
-                }
-
-                rowIdx += p2;
-                for (size_t i = p2 + 1; (i < costSize); ++i)
-                {
-                    double dist = MeshDist(cvxs[p2], cvxs[i]);
-                    if (dist < threshold)
                     {
-                        Model combinedCH, combinedMesh;
-                        MergeCH(cvxs[p2], cvxs[i], combinedCH, params);
-                        MergeMesh(partMeshs[p2], partMeshs[i], combinedMesh);
-                        random_engine.seed(params.seed); // per-pair, matching process_index
-                        costMatrix[rowIdx] = ComputeHCost(combinedMesh, combinedCH, params.rv_k, params.resolution, params.seed);
+                        costMatrix[idx] = INF;
                     }
-                    else
-                        costMatrix[rowIdx] = INF;
-                    rowIdx += i;
-                    assert(rowIdx >= 0);
+                };
+#if defined(_OPENMP)
+                #pragma omp parallel for schedule(dynamic, 1)
+#endif
+                for (int i = 0; i < static_cast<int>(costSize); ++i)
+                {
+                    const size_t idx_i = static_cast<size_t>(i);
+                    if (idx_i != p2)
+                        update_pair(idx_i);
                 }
 
                 // Move the top column in to replace its space
                 const size_t erase_idx = ((costSize - 1) * costSize) >> 1;
                 if (p1 < costSize)
                 {
-                    rowIdx = (addrI * p1) >> 1;
+                    size_t rowIdx = (addrI * p1) >> 1;
                     size_t top_row = erase_idx;
                     for (size_t i = 0; i < p1; ++i)
                     {
@@ -550,6 +543,21 @@ namespace coacd
             vector<Model> pos_slots(num_inputs), neg_slots(num_inputs);
             vector<Model> done_ch(num_inputs), done_mesh(num_inputs);
             vector<char> has_pos(num_inputs, 0), has_neg(num_inputs, 0), done(num_inputs, 0);
+            // When fewer parts are active than CPU threads (early levels 0..3),
+            // split the thread budget across parts so each part can parallelize
+            // its internal MCTS, clipping, and hull evaluations.
+            int inner_threads = 1;
+#if defined(_OPENMP)
+            const int max_t = omp_get_max_threads();
+#if _OPENMP >= 200805
+            inner_threads = std::max(1, max_t / std::max(1, num_inputs));
+#else
+            // OpenMP 2.0 (e.g., MSVC /openmp) lacks omp_set_max_active_levels(),
+            // so only parallelize inside MCTS when a single part runs on the main thread.
+            if (num_inputs == 1 && max_t > 1)
+                inner_threads = max_t;
+#endif
+#endif
             auto process_mesh_part = [&](int p) {
                 double local_cut_area;
                 random_engine.seed(params.seed);
@@ -569,7 +577,7 @@ namespace coacd
                     Node *node = new Node(params);
                     State state(params, pmesh);
                     node->set_state(state);
-                    Node *best_next_node = MonteCarloTreeSearch(params, node, best_path);
+                    Node *best_next_node = MonteCarloTreeSearch(params, node, best_path, inner_threads);
                     if (best_next_node == NULL)
                     {
                         done_ch[p] = pCH;
@@ -580,7 +588,7 @@ namespace coacd
                     else
                     {
                         bestplane = best_next_node->state->current_value.first;
-                        TernaryMCTS(pmesh, params, bestplane, best_path, best_next_node->quality_value); // using Rv to Ternary refine
+                        TernaryMCTS(pmesh, params, bestplane, best_path, best_next_node->quality_value, 1, 0.0001, inner_threads); // using Rv to Ternary refine
                         free_tree(node, 0);
 
                         Model pos, neg;
@@ -592,30 +600,51 @@ namespace coacd
                         }
                         if ((int)pos.triangles.size() > 0)
                         {
-                            pos_slots[p] = pos;
+                            pos_slots[p] = std::move(pos);
                             has_pos[p] = 1;
                         }
                         if ((int)neg.triangles.size() > 0)
                         {
-                            neg_slots[p] = neg;
+                            neg_slots[p] = std::move(neg);
                             has_neg[p] = 1;
                         }
                     }
                 }
                 else
                 {
-                    done_ch[p] = pCH;
-                    done_mesh[p] = pmesh;
+                    done_ch[p] = std::move(pCH);
+                    done_mesh[p] = std::move(pmesh);
                     done[p] = 1;
                 }
             };
 
 #if defined(_OPENMP)
-            #pragma omp parallel for default(none) shared(num_inputs, process_mesh_part)
-            for (int p = 0; p < num_inputs; p++)
+            // Enable 2-level nested OpenMP only when both outer parts and inner MCTS
+            // work are parallel; cap outer_threads at min(num_inputs, max_t) so
+            // outer_threads * inner_threads never oversubscribes the CPU.
+#if _OPENMP >= 200805
+            const int prev_levels = omp_get_max_active_levels();
+            if (inner_threads > 1 && num_inputs > 1)
+                omp_set_max_active_levels(2);
+#endif
+            if (num_inputs == 1)
             {
-            	process_mesh_part(p);
+                // Avoid outer parallel-region overhead when processing the single root part.
+                process_mesh_part(0);
             }
+            else
+            {
+                const int outer_threads = std::min(num_inputs, max_t);
+                #pragma omp parallel for num_threads(outer_threads) schedule(dynamic, 1) default(none) shared(num_inputs, process_mesh_part)
+                for (int p = 0; p < num_inputs; p++)
+                {
+                    process_mesh_part(p);
+                }
+            }
+#if _OPENMP >= 200805
+            if (inner_threads > 1 && num_inputs > 1)
+                omp_set_max_active_levels(prev_levels);
+#endif
 #elif defined(WITH_STD_THREADS)
             unsigned int num_threads = std::thread::hardware_concurrency();
             if (num_threads == 0) num_threads = 4;

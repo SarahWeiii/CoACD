@@ -76,7 +76,7 @@ namespace coacd
     bool is_terminal();
     double compute_reward();
     Plane one_move(int worst_part_idx);
-    State get_next_state_with_random_choice();
+    State get_next_state_with_random_choice(int inner_threads = 1);
   };
 
   class Node
@@ -111,18 +111,18 @@ namespace coacd
     void add_child(Node *sub_node);
   };
 
-  Node *tree_policy(Node *node, double initial_cost, bool &flag);
-  double default_policy(Node *node, Params &params, vector<Plane> &current_path);
-  Node *expand(Node *node);
+  Node *tree_policy(Node *node, double initial_cost, bool &flag, int inner_threads = 1);
+  double default_policy(Node *node, Params &params, vector<Plane> &current_path, int inner_threads = 1);
+  Node *expand(Node *node, int inner_threads = 1);
   Node *best_child(Node *node, bool is_exploration, double initial_cost = 0.1);
   void backup(Node *node, double reward, vector<Plane> &current_path, vector<Plane> &best_path);
-  Node *MonteCarloTreeSearch(Params &params, Node *node, vector<Plane> &best_path);
+  Node *MonteCarloTreeSearch(Params &params, Node *node, vector<Plane> &best_path, int inner_threads = 1);
 
   bool clip_by_path(Model &m, double &final_cost, Params &params, Plane &first_plane, vector<Plane> &best_path);
-  bool TernaryMCTS(Model &m, Params &params, Plane &bestplane, vector<Plane> &best_path, double best_cost, bool mode = 1, double epsilon = 0.0001);
+  bool TernaryMCTS(Model &m, Params &params, Plane &bestplane, vector<Plane> &best_path, double best_cost, bool mode = 1, double epsilon = 0.0001, int inner_threads = 1);
   void RefineMCTS(Model &m, Params &params, Plane &bestplane, vector<Plane> &best_path, double best_cost, double epsilon = 0.0001);
   void ComputeAxesAlignedClippingPlanes(Model &m, const int mcts_nodes, vector<Plane> &planes, bool shuffle);
-  bool ComputeBestRvClippingPlane(Model &m, Params &params, vector<Plane> &planes, Plane &bestplane, double &bestcost);
+  bool ComputeBestRvClippingPlane(Model &m, Params &params, vector<Plane> &planes, Plane &bestplane, double &bestcost, int inner_threads = 1);
   double ComputeReward(Params &params, double meshCH_v, vector<double> &current_costs, vector<Part> &current_parts, int &worst_part_idx, double ori_mesh_area, double ori_mesh_volume);
   void free_tree(Node *root, int idx);
 }

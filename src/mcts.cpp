@@ -1,3 +1,5 @@
+#include <array>
+#include <exception>
 #include <stdint.h>
 #include "mcts.h"
 #include "process.h"
@@ -126,7 +128,7 @@ namespace coacd
     {
         return current_parts[worst_part_idx].get_one_move();
     }
-    State State::get_next_state_with_random_choice()
+    State State::get_next_state_with_random_choice(int inner_threads)
     {
         // choose the mesh with highest score and pick one available move
         Plane cutting_plane = one_move(worst_part_idx);
@@ -153,10 +155,33 @@ namespace coacd
                     _current_parts.push_back(current_parts[i]);
                 }
             }
-            pos.ComputeAPX(posCH);
-            neg.ComputeAPX(negCH);
-            double cost_pos = ComputeRv(pos, posCH, params.rv_k);
-            double cost_neg = ComputeRv(neg, negCH, params.rv_k);
+            double cost_pos = 0, cost_neg = 0;
+#if defined(_OPENMP)
+            // Compute the two independent half-mesh hulls and Rv costs in parallel.
+            if (inner_threads >= 2)
+            {
+                #pragma omp parallel sections num_threads(2)
+                {
+                    #pragma omp section
+                    {
+                        pos.ComputeAPX(posCH);
+                        cost_pos = ComputeRv(pos, posCH, params.rv_k);
+                    }
+                    #pragma omp section
+                    {
+                        neg.ComputeAPX(negCH);
+                        cost_neg = ComputeRv(neg, negCH, params.rv_k);
+                    }
+                }
+            }
+            else
+#endif
+            {
+                pos.ComputeAPX(posCH);
+                neg.ComputeAPX(negCH);
+                cost_pos = ComputeRv(pos, posCH, params.rv_k);
+                cost_neg = ComputeRv(neg, negCH, params.rv_k);
+            }
             Part part_pos(params, pos);
             Part part_neg(params, neg);
             _current_parts.push_back(part_pos);
@@ -297,7 +322,8 @@ namespace coacd
         for (int i = 1; i < N; i++)
         {
             Model _pos, _neg, _posCH, _negCH;
-            flag = Clip(parts[worst_idx], _pos, _neg, best_path[N - 1 - i], tmp);
+            Plane step_plane = best_path[N - 1 - i];
+            flag = Clip(parts[worst_idx], _pos, _neg, step_plane, tmp);
             if (!flag)
             {
                 final_cost = INF;
@@ -344,7 +370,7 @@ namespace coacd
         return true;
     }
 
-    bool TernaryMCTS(Model &m, Params &params, Plane &bestplane, vector<Plane> &best_path, double best_cost, bool mode, double epsilon)
+    bool TernaryMCTS(Model &m, Params &params, Plane &bestplane, vector<Plane> &best_path, double best_cost, bool mode, double epsilon, int inner_threads)
     {
         double *bbox = m.GetBBox();
         double interval;
@@ -353,7 +379,32 @@ namespace coacd
         double best_within_three = INF;
         Plane best_plane_within_three;
         double Hmin;
-        bool flag;
+
+        // Evaluate both ternary-search probe planes in parallel when inner_threads >= 2;
+        // clip_by_path copies each plane locally so m and best_path are read-only.
+        auto eval_pair = [&](Plane &p1, Plane &p2, double &E1, double &E2) {
+#if defined(_OPENMP)
+            if (inner_threads >= 2)
+            {
+                #pragma omp parallel sections num_threads(2)
+                {
+                    #pragma omp section
+                    {
+                        clip_by_path(m, E1, params, p1, best_path);
+                    }
+                    #pragma omp section
+                    {
+                        clip_by_path(m, E2, params, p2, best_path);
+                    }
+                }
+            }
+            else
+#endif
+            {
+                clip_by_path(m, E1, params, p1, best_path);
+                clip_by_path(m, E2, params, p2, best_path);
+            }
+        };
 
         if (fabs(bestplane.a - 1.0) < 1e-4 || !mode)
         {
@@ -373,34 +424,38 @@ namespace coacd
                 return false;
             size_t iter = 0;
             double res = 0;
+            double res_E = INF;
+            bool has_res = false;
             while (left + epsilon < right && iter++ < thres)
             {
-                Model pos1, neg1, posCH1, negCH1, pos2, neg2, posCH2, negCH2;
                 double margin = (right - left) / 3.0;
                 double m1 = left + margin;
                 double m2 = m1 + margin;
                 Plane p1 = Plane(1.0, 0.0, 0.0, -m1), p2 = Plane(1.0, 0.0, 0.0, -m2);
 
-                double E1;
-                flag = clip_by_path(m, E1, params, p1, best_path);
-
-                double E2;
-                flag = clip_by_path(m, E2, params, p2, best_path);
+                double E1, E2;
+                eval_pair(p1, p2, E1, E2);
 
                 if (E1 < E2)
                 {
                     right = m2;
                     res = m1;
+                    res_E = E1;
                 }
                 else
                 {
                     left = m1;
                     res = m2;
+                    res_E = E2;
                 }
+                has_res = true;
             }
             Plane tp;
             tp = Plane(1.0, 0.0, 0.0, -res);
-            flag = clip_by_path(m, Hmin, params, tp, best_path);
+            if (has_res)
+                Hmin = res_E;
+            else
+                clip_by_path(m, Hmin, params, tp, best_path);
 
             if (Hmin < best_cost)
                 bestplane = tp;
@@ -431,33 +486,37 @@ namespace coacd
                 return false;
             size_t iter = 0;
             double res = 0;
+            double res_E = INF;
+            bool has_res = false;
             while (left + epsilon < right && iter++ < thres)
             {
-                Model pos1, neg1, posCH1, negCH1, pos2, neg2, posCH2, negCH2;
                 double margin = (right - left) / 3.0;
                 double m1 = left + margin;
                 double m2 = m1 + margin;
                 Plane p1 = Plane(0.0, 1.0, 0.0, -m1), p2 = Plane(0.0, 1.0, 0.0, -m2);
 
-                double E1;
-                flag = clip_by_path(m, E1, params, p1, best_path);
-
-                double E2;
-                flag = clip_by_path(m, E2, params, p2, best_path);
+                double E1, E2;
+                eval_pair(p1, p2, E1, E2);
                 if (E1 < E2)
                 {
                     right = m2;
                     res = m1;
+                    res_E = E1;
                 }
                 else
                 {
                     left = m1;
                     res = m2;
+                    res_E = E2;
                 }
+                has_res = true;
             }
             Plane tp;
             tp = Plane(0.0, 1.0, 0.0, -res);
-            flag = clip_by_path(m, Hmin, params, tp, best_path);
+            if (has_res)
+                Hmin = res_E;
+            else
+                clip_by_path(m, Hmin, params, tp, best_path);
 
             if (Hmin < best_cost)
                 bestplane = tp;
@@ -488,33 +547,37 @@ namespace coacd
                 return false;
             size_t iter = 0;
             double res = 0;
+            double res_E = INF;
+            bool has_res = false;
             while (left + epsilon < right && iter++ < thres)
             {
-                Model pos1, neg1, posCH1, negCH1, pos2, neg2, posCH2, negCH2;
                 double margin = (right - left) / 3.0;
                 double m1 = left + margin;
                 double m2 = m1 + margin;
                 Plane p1 = Plane(0.0, 0.0, 1.0, -m1), p2 = Plane(0.0, 0.0, 1.0, -m2);
 
-                double E1;
-                flag = clip_by_path(m, E1, params, p1, best_path);
-
-                double E2;
-                flag = clip_by_path(m, E2, params, p2, best_path);
+                double E1, E2;
+                eval_pair(p1, p2, E1, E2);
                 if (E1 < E2)
                 {
                     right = m2;
                     res = m1;
+                    res_E = E1;
                 }
                 else
                 {
                     left = m1;
                     res = m2;
+                    res_E = E2;
                 }
+                has_res = true;
             }
             Plane tp;
             tp = Plane(0.0, 0.0, 1.0, -res);
-            flag = clip_by_path(m, Hmin, params, tp, best_path);
+            if (has_res)
+                Hmin = res_E;
+            else
+                clip_by_path(m, Hmin, params, tp, best_path);
 
             if (Hmin < best_cost)
                 bestplane = tp;
@@ -633,14 +696,136 @@ namespace coacd
         }
     }
 
-    bool ComputeBestRvClippingPlane(Model &m, Params &params, vector<Plane> &planes, Plane &bestplane, double &bestcost)
+    bool ComputeBestRvClippingPlane(Model &m, Params &params, vector<Plane> &planes, Plane &bestplane, double &bestcost, int inner_threads)
     {
-        if ((int)planes.size() == 0)
+        int n = (int)planes.size();
+        if (n == 0)
             return false;
         double H_min = INF;
+#if defined(_OPENMP)
+        // Parallelize candidate plane evaluation when inner_threads > 1. All three
+        // parallel branches perform the final min-cost reduction sequentially in
+        // index order (0..n-1) so strict '<' tie-breaking matches the serial loop.
+        if (inner_threads > 1 && n > 0)
+        {
+            struct Cand
+            {
+                bool valid = false;
+                Model pos, neg;
+                double h_pos = INF, h_neg = INF;
+                double H = INF;
+            };
+            vector<Cand> cands(n);
+            if (inner_threads >= 2 * n && n > 1)
+            {
+                // Enough threads to parallelize both the n clips and all 2*n half-mesh hulls.
+                #pragma omp parallel for num_threads(n) schedule(static, 1)
+                for (int i = 0; i < n; i++)
+                {
+                    double cut_area;
+                    if (Clip(m, cands[i].pos, cands[i].neg, planes[i], cut_area) &&
+                        !cands[i].pos.points.empty() && !cands[i].neg.points.empty())
+                    {
+                        cands[i].valid = true;
+                    }
+                }
+                #pragma omp parallel for num_threads(2 * n) schedule(static, 1)
+                for (int k = 0; k < 2 * n; k++)
+                {
+                    int i = k >> 1;
+                    if (!cands[i].valid)
+                        continue;
+                    Model ch;
+                    if ((k & 1) == 0)
+                    {
+                        cands[i].pos.ComputeAPX(ch);
+                        cands[i].h_pos = ComputeRv(cands[i].pos, ch, params.rv_k);
+                    }
+                    else
+                    {
+                        cands[i].neg.ComputeAPX(ch);
+                        cands[i].h_neg = ComputeRv(cands[i].neg, ch, params.rv_k);
+                    }
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    if (!cands[i].valid)
+                        continue;
+                    double H = max(cands[i].h_pos, cands[i].h_neg);
+                    if (H < H_min)
+                    {
+                        H_min = H;
+                        bestplane = planes[i];
+                        bestcost = H;
+                    }
+                }
+            }
+            else if (n > 1)
+            {
+                // Fewer than 2*n threads: parallelize across the n candidate planes,
+                // computing each candidate's clip and both half-hulls on one thread.
+                #pragma omp parallel for num_threads(std::min(n, inner_threads)) schedule(static, 1)
+                for (int i = 0; i < n; i++)
+                {
+                    double cut_area;
+                    if (Clip(m, cands[i].pos, cands[i].neg, planes[i], cut_area) &&
+                        !cands[i].pos.points.empty() && !cands[i].neg.points.empty())
+                    {
+                        Model posCH, negCH;
+                        cands[i].pos.ComputeAPX(posCH);
+                        cands[i].neg.ComputeAPX(negCH);
+                        cands[i].H = ComputeTotalRv(m, cands[i].pos, posCH, cands[i].neg, negCH, params.rv_k, planes[i]);
+                        cands[i].valid = true;
+                    }
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    if (cands[i].valid && cands[i].H < H_min)
+                    {
+                        H_min = cands[i].H;
+                        bestplane = planes[i];
+                        bestcost = cands[i].H;
+                    }
+                }
+            }
+            else
+            {
+                // Single candidate plane: clip once, then compute pos/neg hulls in parallel.
+                Model pos, neg;
+                double cut_area;
+                if (Clip(m, pos, neg, planes[0], cut_area) && !pos.points.empty() && !neg.points.empty())
+                {
+                    double h_pos = INF, h_neg = INF;
+                    #pragma omp parallel sections num_threads(2)
+                    {
+                        #pragma omp section
+                        {
+                            Model posCH;
+                            pos.ComputeAPX(posCH);
+                            h_pos = ComputeRv(pos, posCH, params.rv_k);
+                        }
+                        #pragma omp section
+                        {
+                            Model negCH;
+                            neg.ComputeAPX(negCH);
+                            h_neg = ComputeRv(neg, negCH, params.rv_k);
+                        }
+                    }
+                    double H = max(h_pos, h_neg);
+                    if (H < H_min)
+                    {
+                        H_min = H;
+                        bestplane = planes[0];
+                        bestcost = H;
+                    }
+                }
+            }
+            return true;
+        }
+#endif
         double cut_area;
         bool flag;
-        for (int i = 0; i < (int)planes.size(); i++)
+        for (int i = 0; i < n; i++)
         {
             Model pos, neg, posCH, negCH;
 
@@ -688,7 +873,7 @@ namespace coacd
         return h_max;
     }
 
-    Node *tree_policy(Node *node, double initial_cost, bool &flag)
+    Node *tree_policy(Node *node, double initial_cost, bool &flag, int inner_threads)
     {
         while (node->get_state()->is_terminal() == false)
         {
@@ -698,7 +883,7 @@ namespace coacd
             }
             else
             {
-                Node *sub_node = expand(node);
+                Node *sub_node = expand(node, inner_threads);
                 return sub_node;
             }
         }
@@ -706,7 +891,7 @@ namespace coacd
         return node;
     }
 
-    double default_policy(Node *node, Params &params, vector<Plane> &current_path) // evaluate the quality until the mesh is all cut MAX_ROUND times
+    double default_policy(Node *node, Params &params, vector<Plane> &current_path, int inner_threads) // evaluate the quality until the mesh is all cut MAX_ROUND times
     {
         State *original_state = node->get_state();
         State current_state = *original_state;
@@ -723,7 +908,7 @@ namespace coacd
             {
                 break;
             }
-            ComputeBestRvClippingPlane(current_state.current_parts[current_state.worst_part_idx].current_mesh, params, planes, bestplane, bestcost);
+            ComputeBestRvClippingPlane(current_state.current_parts[current_state.worst_part_idx].current_mesh, params, planes, bestplane, bestcost, inner_threads);
 
             Model pos, neg, posCH, negCH;
             bool clipf = Clip(current_state.current_parts[current_state.worst_part_idx].current_mesh, pos, neg, bestplane, cut_area);
@@ -767,9 +952,9 @@ namespace coacd
         return current_state.current_cost / params.mcts_max_depth; // mean
     }
 
-    Node *expand(Node *node)
+    Node *expand(Node *node, int inner_threads)
     {
-        State new_state = node->get_state()->get_next_state_with_random_choice();
+        State new_state = node->get_state()->get_next_state_with_random_choice(inner_threads);
 
         Node *sub_node = new Node(node->params);
         sub_node->set_state(new_state);
@@ -845,20 +1030,270 @@ namespace coacd
         return;
     }
 
-    Node *MonteCarloTreeSearch(Params &params, Node *node, vector<Plane> &best_path)
+    Node *MonteCarloTreeSearch(Params &params, Node *node, vector<Plane> &best_path, int inner_threads)
     {
         int computation_budget = params.mcts_iteration;
-        Model initial_mesh = node->get_state()->current_parts[0].current_mesh, initial_ch;
+        State *root_state = node->get_state();
+        Model initial_mesh = root_state->current_parts[0].current_mesh, initial_ch;
         initial_mesh.ComputeAPX(initial_ch);
         double cost = ComputeRv(initial_mesh, initial_ch, params.rv_k) / params.mcts_max_depth;
         vector<Plane> current_path;
 
-        for (int i = 0; i < computation_budget; i++)
+        int iter = 0;
+#if defined(_OPENMP)
+        auto has_mcts_moves = [&](const double bbox[6]) -> bool {
+            const double eps = 1e-6;
+            for (int ax = 0; ax < 3; ++ax)
+            {
+                double lo = bbox[2 * ax], hi = bbox[2 * ax + 1];
+                double interval = max(0.01, abs(lo - hi) / ((double)params.mcts_nodes + 1));
+                double step = max(0.015, interval);
+                if (lo + step <= hi - step + eps)
+                    return true;
+            }
+            return false;
+        };
+
+        struct BatchJob
+        {
+            Node *parent_node = nullptr;
+            int move_idx = 0;
+            bool clip_ok = false;
+            Plane cutting_plane;
+            int parent_worst_idx = 0;
+            Model pos, neg;
+            double cost_pos = 0, cost_neg = 0;
+            double single_reward = 0;
+            int worst_idx = 0;
+            double reward = 0;
+            vector<Plane> path;
+            vector<array<double, 6>> rollout_bboxes;
+            std::exception_ptr exception = nullptr;
+        };
+
+        auto eval_parallel_batch = [&](vector<BatchJob> &jobs) {
+            const int B = static_cast<int>(jobs.size());
+            #pragma omp parallel for num_threads(std::min(B, inner_threads)) schedule(dynamic, 1)
+            for (int idx = 0; idx < B; idx++)
+            {
+                BatchJob &it = jobs[idx];
+                try
+                {
+                State *pstate = it.parent_node->get_state();
+                const int pw = pstate->worst_part_idx;
+                it.parent_worst_idx = pw;
+                it.cutting_plane = pstate->current_parts[pw].available_moves[it.move_idx];
+                const Model &src_mesh = pstate->current_parts[pw].current_mesh;
+
+                double cut_area;
+                if (!Clip(src_mesh, it.pos, it.neg, it.cutting_plane, cut_area))
+                {
+                    it.clip_ok = false;
+                    it.reward = INF / params.mcts_max_depth;
+                    continue;
+                }
+                it.clip_ok = true;
+                Model posCH, negCH;
+                it.pos.ComputeAPX(posCH);
+                it.neg.ComputeAPX(negCH);
+                it.cost_pos = ComputeRv(it.pos, posCH, params.rv_k);
+                it.cost_neg = ComputeRv(it.neg, negCH, params.rv_k);
+
+                // Keep pointers to immutable source meshes for untouched parts and owned
+                // Models for newly created rollout halves.
+                vector<const Model *> cur_meshes;
+                std::deque<Model> owned_meshes;
+                vector<bool> cur_has_moves;
+                vector<double> cur_costs;
+                const int n_parent = (int)pstate->current_parts.size();
+                cur_meshes.reserve(n_parent + params.mcts_max_depth * 2);
+                cur_has_moves.reserve(n_parent + params.mcts_max_depth * 2);
+                cur_costs.reserve(n_parent + params.mcts_max_depth * 2);
+                for (int j = 0; j < n_parent; j++)
+                {
+                    if (j != pw)
+                    {
+                        cur_meshes.push_back(&pstate->current_parts[j].current_mesh);
+                        cur_has_moves.push_back(!pstate->current_parts[j].available_moves.empty());
+                        cur_costs.push_back(pstate->current_costs[j]);
+                    }
+                }
+                cur_meshes.push_back(&it.pos);
+                cur_meshes.push_back(&it.neg);
+                cur_has_moves.push_back(has_mcts_moves(it.pos.bbox));
+                cur_has_moves.push_back(has_mcts_moves(it.neg.bbox));
+                cur_costs.push_back(it.cost_pos);
+                cur_costs.push_back(it.cost_neg);
+
+                double h_max = 0;
+                int w_idx = 0;
+                for (int j = 0; j < (int)cur_costs.size(); j++)
+                {
+                    if (cur_costs[j] > h_max)
+                    {
+                        h_max = cur_costs[j];
+                        w_idx = j;
+                    }
+                }
+                it.single_reward = h_max;
+                it.worst_idx = w_idx;
+
+                int cur_round = pstate->current_round + 1;
+                int cur_worst = w_idx;
+                double cur_cost = pstate->current_cost + it.single_reward;
+
+                vector<Plane> planes;
+                while (cur_round < params.mcts_max_depth && cur_has_moves[cur_worst])
+                {
+                    Model &worst_mesh = *const_cast<Model *>(cur_meshes[cur_worst]);
+                    planes.clear();
+                    Plane bestplane;
+                    double bestcost, ca;
+                    ComputeAxesAlignedClippingPlanes(worst_mesh, MCTS_RANDOM_CUT, planes);
+                    if (planes.empty())
+                        break;
+                    ComputeBestRvClippingPlane(worst_mesh, params, planes, bestplane, bestcost, 1);
+
+                    Model rpos, rneg, rposCH, rnegCH;
+                    bool clipf = Clip(worst_mesh, rpos, rneg, bestplane, ca);
+                    if (!clipf)
+                        throw runtime_error("Wrong MCTS clip proposal!");
+                    rpos.ComputeAPX(rposCH);
+                    rneg.ComputeAPX(rnegCH);
+                    double cp = ComputeRv(rpos, rposCH, params.rv_k);
+                    double cn = ComputeRv(rneg, rnegCH, params.rv_k);
+
+                    it.path.push_back(bestplane);
+                    array<double, 6> bpos, bneg;
+                    std::copy(rpos.bbox, rpos.bbox + 6, bpos.begin());
+                    std::copy(rneg.bbox, rneg.bbox + 6, bneg.begin());
+                    it.rollout_bboxes.push_back(bpos);
+                    it.rollout_bboxes.push_back(bneg);
+
+                    cur_costs.erase(cur_costs.begin() + cur_worst);
+                    cur_meshes.erase(cur_meshes.begin() + cur_worst);
+                    cur_has_moves.erase(cur_has_moves.begin() + cur_worst);
+
+                    owned_meshes.push_back(std::move(rpos));
+                    const Model *p_ptr = &owned_meshes.back();
+                    owned_meshes.push_back(std::move(rneg));
+                    const Model *n_ptr = &owned_meshes.back();
+
+                    cur_meshes.push_back(p_ptr);
+                    cur_meshes.push_back(n_ptr);
+                    cur_has_moves.push_back(has_mcts_moves(bpos.data()));
+                    cur_has_moves.push_back(has_mcts_moves(bneg.data()));
+                    cur_costs.push_back(cp);
+                    cur_costs.push_back(cn);
+
+                    double step_h = 0;
+                    int next_w = cur_worst;
+                    for (int j = 0; j < (int)cur_costs.size(); j++)
+                    {
+                        if (cur_costs[j] > step_h)
+                        {
+                            step_h = cur_costs[j];
+                            next_w = j;
+                        }
+                    }
+                    cur_worst = next_w;
+                    cur_cost += step_h;
+                    cur_round++;
+                }
+                it.reward = cur_cost / params.mcts_max_depth;
+                }
+                catch (...)
+                {
+                    it.exception = std::current_exception();
+                }
+            }
+        };
+
+        vector<Plane> replay_moves;
+        auto commit_job = [&](BatchJob &it) {
+            if (it.exception)
+                std::rethrow_exception(it.exception);
+            State *pstate = it.parent_node->get_state();
+            const int pw = it.parent_worst_idx;
+            pstate->current_parts[pw].next_choice++;
+            Node *sub_node = new Node(it.parent_node->params);
+            if (!it.clip_ok)
+            {
+                State next_state(pstate->params, pstate->current_costs, pstate->current_parts, pstate->initial_part);
+                next_state.current_cost = INF;
+                next_state.current_round = params.mcts_max_depth;
+                sub_node->set_state(next_state);
+                it.parent_node->add_child(sub_node);
+                backup(sub_node, it.reward, it.path, best_path);
+            }
+            else
+            {
+                vector<double> child_costs;
+                vector<Part> child_parts;
+                child_costs.reserve(pstate->current_parts.size() + 1);
+                child_parts.reserve(pstate->current_parts.size() + 1);
+                for (int j = 0; j < (int)pstate->current_parts.size(); j++)
+                {
+                    if (j != pw)
+                    {
+                        child_costs.push_back(pstate->current_costs[j]);
+                        child_parts.push_back(pstate->current_parts[j]);
+                    }
+                }
+                child_parts.emplace_back(params, std::move(it.pos));
+                child_parts.emplace_back(params, std::move(it.neg));
+                child_costs.push_back(it.cost_pos);
+                child_costs.push_back(it.cost_neg);
+
+                State next_state(params, child_costs, child_parts, pstate->initial_part);
+                next_state.current_value = make_pair(it.cutting_plane, pw);
+                next_state.current_score = it.single_reward;
+                next_state.worst_part_idx = it.worst_idx;
+                next_state.current_cost = pstate->current_cost + it.single_reward;
+                next_state.current_round = pstate->current_round + 1;
+
+                sub_node->set_state(next_state);
+                it.parent_node->add_child(sub_node);
+
+                // Replay the exact RNG shuffles performed by default_policy's Part constructions.
+                Model bbox_stub;
+                for (const auto &bb : it.rollout_bboxes)
+                {
+                    std::copy(bb.begin(), bb.end(), bbox_stub.bbox);
+                    replay_moves.clear();
+                    ComputeAxesAlignedClippingPlanes(bbox_stub, params.mcts_nodes, replay_moves, true);
+                }
+                backup(sub_node, it.reward, it.path, best_path);
+            }
+        };
+
+        // Expand all root children in parallel (every root move is guaranteed to be expanded).
+        if (inner_threads > 1 && !root_state->is_terminal() && node->children.empty() && root_state->current_parts.size() == 1)
+        {
+            const int total_moves = (int)root_state->current_parts[0].available_moves.size();
+            const int batch = std::min(computation_budget, total_moves);
+            if (batch > 1)
+            {
+                vector<BatchJob> jobs(batch);
+                for (int i = 0; i < batch; i++)
+                {
+                    jobs[i].parent_node = node;
+                    jobs[i].move_idx = i;
+                }
+                eval_parallel_batch(jobs);
+                for (int i = 0; i < batch; i++)
+                    commit_job(jobs[i]);
+                iter = batch;
+            }
+        }
+#endif
+
+        for (; iter < computation_budget; iter++)
         {
             current_path.clear();
             bool flag = false;
-            Node *expand_node = tree_policy(node, cost, flag);
-            double reward = default_policy(expand_node, params, current_path);
+            Node *expand_node = tree_policy(node, cost, flag, inner_threads);
+            double reward = default_policy(expand_node, params, current_path, inner_threads);
             backup(expand_node, reward, current_path, best_path);
         }
         Node *best_next_node = best_child(node, false);
