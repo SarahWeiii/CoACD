@@ -44,6 +44,7 @@ The complete example script is in `python/package/bin/coacd`, run it by the foll
 cd python
 python package/bin/coacd -i $InputFile -o $OutputFile
 ```
+When the output is an OBJ, pass `--mtl` to also generate its MTL material file. By default, only the OBJ is written.
 
 Note: The input mesh must be a triangle mesh. In Blender, you can triangulate the mesh to convert non-triangular faces (e.g., quads or n-gons) to triangles.
 
