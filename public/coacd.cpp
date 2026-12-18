@@ -135,6 +135,22 @@ void set_log_level(std::string_view level) {
   } else {
     throw std::runtime_error("invalid log level " + std::string(level));
   }
+#else
+  if (level == "off") {
+    logger::set_level(logger::Level::off);
+  } else if (level == "debug") {
+    logger::set_level(logger::Level::debug);
+  } else if (level == "info") {
+    logger::set_level(logger::Level::info);
+  } else if (level == "warn" || level == "warning") {
+    logger::set_level(logger::Level::warn);
+  } else if (level == "error" || level == "err") {
+    logger::set_level(logger::Level::err);
+  } else if (level == "critical") {
+    logger::set_level(logger::Level::critical);
+  } else {
+    throw std::runtime_error("invalid log level " + std::string(level));
+  }
 #endif
 }
 

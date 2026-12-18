@@ -20,6 +20,12 @@ namespace coacd
         #ifndef DISABLE_SPDLOG
         std::shared_ptr<spdlog::logger> get();
         #else
+        // Without spdlog, messages below this level are dropped. Set it with
+        // `coacd::set_log_level`. Defaults to info, like the spdlog logger.
+        enum class Level { debug, info, warn, err, critical, off };
+        Level get_level();
+        void set_level(Level level);
+
         template <typename Arg, typename... Args>
         void doPrint(std::ostream& out, Arg&& arg, Args&&... args)
         {
@@ -36,7 +42,8 @@ namespace coacd
             #ifndef DISABLE_SPDLOG
             get()->debug(COACD_RUNTIME_FMT(fmt), args...);
             #else
-            doPrint(std::cout, fmt, args...);
+            if (get_level() <= Level::debug)
+                doPrint(std::cout, fmt, args...);
             #endif
         };
 
@@ -46,7 +53,8 @@ namespace coacd
             #ifndef DISABLE_SPDLOG
             get()->info(COACD_RUNTIME_FMT(fmt), args...);
             #else
-            doPrint(std::cout, fmt, args...);
+            if (get_level() <= Level::info)
+                doPrint(std::cout, fmt, args...);
             #endif
         };
 
@@ -56,7 +64,8 @@ namespace coacd
             #ifndef DISABLE_SPDLOG
             get()->warn(COACD_RUNTIME_FMT(fmt), args...);
             #else
-            doPrint(std::cout, fmt, args...);
+            if (get_level() <= Level::warn)
+                doPrint(std::cout, fmt, args...);
             #endif
         };
 
@@ -66,7 +75,8 @@ namespace coacd
             #ifndef DISABLE_SPDLOG
             get()->error(COACD_RUNTIME_FMT(fmt), args...);
             #else
-            doPrint(std::cout, fmt, args...);
+            if (get_level() <= Level::err)
+                doPrint(std::cout, fmt, args...);
             #endif
         };
 
@@ -76,7 +86,8 @@ namespace coacd
             #ifndef DISABLE_SPDLOG
             get()->critical(COACD_RUNTIME_FMT(fmt), args...);
             #else
-            doPrint(std::cout, fmt, args...);
+            if (get_level() <= Level::critical)
+                doPrint(std::cout, fmt, args...);
             #endif
         };
 
