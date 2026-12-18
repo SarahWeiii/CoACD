@@ -5,6 +5,8 @@
 #endif
 #include "../src/process.h"
 
+#include <stdexcept>
+
 namespace coacd {
 void RecoverParts(vector<Model> &meshes, vector<double> bbox,
                   array<array<double, 3>, 3> rot) {
