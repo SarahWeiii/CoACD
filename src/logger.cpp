@@ -20,4 +20,28 @@ namespace coacd
         }
     } // namespace log
 }
+#else
+#include "logger.h"
+#include <atomic>
+
+namespace coacd
+{
+    namespace logger
+    {
+        namespace
+        {
+            std::atomic<Level> current_level{Level::info};
+        }
+
+        Level get_level()
+        {
+            return current_level.load(std::memory_order_relaxed);
+        }
+
+        void set_level(Level level)
+        {
+            current_level.store(level, std::memory_order_relaxed);
+        }
+    } // namespace logger
+}
 #endif

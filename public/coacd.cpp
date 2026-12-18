@@ -5,6 +5,8 @@
 #endif
 #include "../src/process.h"
 
+#include <stdexcept>
+
 namespace coacd {
 void RecoverParts(vector<Model> &meshes, vector<double> bbox,
                   array<array<double, 3>, 3> rot) {
@@ -132,6 +134,22 @@ void set_log_level(std::string_view level) {
     logger::get()->set_level(spdlog::level::err);
   } else if (level == "critical") {
     logger::get()->set_level(spdlog::level::critical);
+  } else {
+    throw std::runtime_error("invalid log level " + std::string(level));
+  }
+#else
+  if (level == "off") {
+    logger::set_level(logger::Level::off);
+  } else if (level == "debug") {
+    logger::set_level(logger::Level::debug);
+  } else if (level == "info") {
+    logger::set_level(logger::Level::info);
+  } else if (level == "warn" || level == "warning") {
+    logger::set_level(logger::Level::warn);
+  } else if (level == "error" || level == "err") {
+    logger::set_level(logger::Level::err);
+  } else if (level == "critical") {
+    logger::set_level(logger::Level::critical);
   } else {
     throw std::runtime_error("invalid log level " + std::string(level));
   }
